@@ -48,6 +48,13 @@ self_update_enabled = true
 browse_default_view = "all"
 # Start with the window maximized
 start_maximized = false
+# Remembered main-window size (updated as you resize)
+window_width = 1280.0
+window_height = 800.0
+# Browse layout: grid (thumbnail cards) or list (rows)
+browse_layout = "grid"
+# Browse thumbnail (target card) width in px, 140-280
+thumbnail_size = 185.0
 # File completed downloads/imports into the library layout automatically
 auto_file_new_mods = false
 # Keep download history between sessions

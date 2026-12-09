@@ -354,6 +354,63 @@ impl ModManager {
         self.config.settings.start_maximized
     }
 
+    /// The remembered main-window size (v1.7.4), clamped
+    /// so a hand-edited config cannot ask the boot
+    /// handover for an unusable window.
+    pub fn window_size(&self) -> (f32, f32) {
+        (
+            crate::config::clamp_window_width(
+                self.config.settings.window_width,
+            ),
+            crate::config::clamp_window_height(
+                self.config.settings.window_height,
+            ),
+        )
+    }
+
+    /// Remember the main-window size; persists to the
+    /// config. The caller settles resize bursts first
+    /// and never passes the splash or a maximized size.
+    pub fn set_window_size(&mut self, width: f32, height: f32) -> Result<()> {
+        self.config.settings.window_width =
+            crate::config::clamp_window_width(width);
+        self.config.settings.window_height =
+            crate::config::clamp_window_height(height);
+        self.config.save()
+    }
+
+    /// The Browse layout key (v1.7.4): "grid" or
+    /// "list", normalized on read.
+    pub fn browse_layout(&self) -> &'static str {
+        crate::config::normalize_browse_layout(
+            &self.config.settings.browse_layout,
+        )
+    }
+
+    /// Remember the Browse layout; persists at once,
+    /// like the theme.
+    pub fn set_browse_layout(&mut self, layout: &str) -> Result<()> {
+        self.config.settings.browse_layout =
+            crate::config::normalize_browse_layout(layout).to_string();
+        self.config.save()
+    }
+
+    /// The Browse grid's thumbnail (target card) size
+    /// in px (v1.7.4), clamped on read.
+    pub fn thumbnail_size(&self) -> f32 {
+        crate::config::clamp_thumbnail_size(
+            self.config.settings.thumbnail_size,
+        )
+    }
+
+    /// Remember the thumbnail size; persists at once,
+    /// like the theme.
+    pub fn set_thumbnail_size(&mut self, size: f32) -> Result<()> {
+        self.config.settings.thumbnail_size =
+            crate::config::clamp_thumbnail_size(size);
+        self.config.save()
+    }
+
     /// Library > Auto-Fill: file completed downloads into
     /// the layout automatically.
     pub fn auto_file_new_mods(&self) -> bool {
@@ -1857,6 +1914,10 @@ mod tests {
                 self_update_enabled: true,
                 browse_default_view: "all".to_string(),
                 start_maximized: false,
+                window_width: crate::config::DEFAULT_WINDOW_WIDTH,
+                window_height: crate::config::DEFAULT_WINDOW_HEIGHT,
+                browse_layout: "grid".to_string(),
+                thumbnail_size: crate::config::DEFAULT_THUMBNAIL_SIZE,
                 auto_file_new_mods: false,
                 keep_download_history: true,
                 fill_log_keep: 10,
@@ -1924,6 +1985,10 @@ mod tests {
                 self_update_enabled: true,
                 browse_default_view: "all".to_string(),
                 start_maximized: false,
+                window_width: crate::config::DEFAULT_WINDOW_WIDTH,
+                window_height: crate::config::DEFAULT_WINDOW_HEIGHT,
+                browse_layout: "grid".to_string(),
+                thumbnail_size: crate::config::DEFAULT_THUMBNAIL_SIZE,
                 auto_file_new_mods: false,
                 keep_download_history: true,
                 fill_log_keep: 10,

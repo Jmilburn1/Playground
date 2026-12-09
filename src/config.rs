@@ -97,6 +97,30 @@ pub struct Settings {
     /// window shape has landed).
     #[serde(default)]
     pub start_maximized: bool,
+    /// The main window's remembered size (v1.7.4): the
+    /// boot handover restores this instead of always
+    /// returning to the old 1280x800 default. Saved as
+    /// the user resizes the window (settled, never the
+    /// splash size). Clamped on read and write — see
+    /// `clamp_window_width` / `clamp_window_height`.
+    #[serde(default = "default_window_width")]
+    pub window_width: f32,
+    #[serde(default = "default_window_height")]
+    pub window_height: f32,
+    /// How Browse lays its mods out (v1.7.4): "grid"
+    /// (thumbnail cards) or "list" (full-width rows).
+    /// Picked on the Browse toolbar, persisted at once
+    /// like the theme. Anything else reads as "grid".
+    #[serde(default = "default_browse_layout")]
+    pub browse_layout: String,
+    /// The Browse grid's target card width in px
+    /// (v1.7.4), driven by the toolbar's thumbnail-size
+    /// slider. 185 is the size the grid always aimed
+    /// for; the card height and icon follow it.
+    /// Clamped on read and write — see
+    /// `clamp_thumbnail_size`.
+    #[serde(default = "default_thumbnail_size")]
+    pub thumbnail_size: f32,
     /// Settings Round 2 (Library): when a download or
     /// install completes into a laid-out library, file the
     /// mod into its category home (and fix its projection)
@@ -148,6 +172,89 @@ fn default_true() -> bool {
 /// Serde default for Settings::browse_default_view.
 fn default_browse_default_view() -> String {
     "all".to_string()
+}
+
+/// The remembered window size's defaults and clamps
+/// (v1.7.4). The floor keeps the shell usable (sidebar
+/// plus a readable Browse column); the ceiling leaves
+/// room for ultrawide displays without letting a
+/// hand-edited config ask for an absurd window.
+pub const DEFAULT_WINDOW_WIDTH: f32 = 1280.0;
+pub const DEFAULT_WINDOW_HEIGHT: f32 = 800.0;
+pub const MIN_WINDOW_WIDTH: f32 = 900.0;
+pub const MAX_WINDOW_WIDTH: f32 = 7680.0;
+pub const MIN_WINDOW_HEIGHT: f32 = 560.0;
+pub const MAX_WINDOW_HEIGHT: f32 = 2880.0;
+
+/// The thumbnail-size slider's default and range
+/// (v1.7.4): 185px is the card width the Browse grid
+/// always aimed for; the ends stay readable — pills,
+/// star, and switch included.
+pub const DEFAULT_THUMBNAIL_SIZE: f32 = 185.0;
+pub const MIN_THUMBNAIL_SIZE: f32 = 140.0;
+pub const MAX_THUMBNAIL_SIZE: f32 = 280.0;
+
+/// Serde default for Settings::window_width.
+fn default_window_width() -> f32 {
+    DEFAULT_WINDOW_WIDTH
+}
+
+/// Serde default for Settings::window_height.
+fn default_window_height() -> f32 {
+    DEFAULT_WINDOW_HEIGHT
+}
+
+/// Serde default for Settings::browse_layout.
+fn default_browse_layout() -> String {
+    "grid".to_string()
+}
+
+/// Serde default for Settings::thumbnail_size.
+fn default_thumbnail_size() -> f32 {
+    DEFAULT_THUMBNAIL_SIZE
+}
+
+/// Clamp a remembered window width. A non-finite value
+/// (hand-edited config) falls back to the default
+/// rather than clamping to an end.
+pub fn clamp_window_width(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_WINDOW_WIDTH, MAX_WINDOW_WIDTH)
+    } else {
+        DEFAULT_WINDOW_WIDTH
+    }
+}
+
+/// Clamp a remembered window height; same contract as
+/// `clamp_window_width`.
+pub fn clamp_window_height(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_WINDOW_HEIGHT, MAX_WINDOW_HEIGHT)
+    } else {
+        DEFAULT_WINDOW_HEIGHT
+    }
+}
+
+/// Clamp a thumbnail size; same contract as
+/// `clamp_window_width`.
+pub fn clamp_thumbnail_size(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(MIN_THUMBNAIL_SIZE, MAX_THUMBNAIL_SIZE)
+    } else {
+        DEFAULT_THUMBNAIL_SIZE
+    }
+}
+
+/// The stored Browse layout key, normalized: only
+/// "list" means list; everything else is the grid, so
+/// a hand-edited config can never strand Browse on a
+/// layout that doesn't exist.
+pub fn normalize_browse_layout(key: &str) -> &'static str {
+    if key == "list" {
+        "list"
+    } else {
+        "grid"
+    }
 }
 
 /// Serde default for Settings::fill_log_keep.
@@ -370,6 +477,10 @@ impl Config {
                 self_update_enabled: true,
                 browse_default_view: "all".to_string(),
                 start_maximized: false,
+                window_width: DEFAULT_WINDOW_WIDTH,
+                window_height: DEFAULT_WINDOW_HEIGHT,
+                browse_layout: default_browse_layout(),
+                thumbnail_size: DEFAULT_THUMBNAIL_SIZE,
                 auto_file_new_mods: false,
                 keep_download_history: true,
                 fill_log_keep: 10,
@@ -429,6 +540,12 @@ cache_ttl_hours = 24
         assert!(settings.self_update_enabled);
         assert_eq!(settings.browse_default_view, "all");
         assert!(!settings.start_maximized);
+        // The v1.7.4 window/layout keys default the same
+        // way in a file written before they existed.
+        assert_eq!(settings.window_width, DEFAULT_WINDOW_WIDTH);
+        assert_eq!(settings.window_height, DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(settings.browse_layout, "grid");
+        assert_eq!(settings.thumbnail_size, DEFAULT_THUMBNAIL_SIZE);
         assert!(!settings.auto_file_new_mods);
         assert!(settings.keep_download_history);
         assert_eq!(settings.fill_log_keep, 10);
@@ -510,6 +627,33 @@ cache_ttl_hours = 24
         assert_eq!(clamp_parallel_scans(99), 16);
         assert_eq!(clamp_cache_ttl_hours(0), 1);
         assert_eq!(clamp_cache_ttl_hours(24), 24);
+    }
+
+    #[test]
+    fn window_and_thumbnail_clamps_hold_their_ranges() {
+        // Inside the range: untouched, including a size
+        // that fits a 1920x1080 screen and ultrawide
+        // widths beyond it.
+        assert_eq!(clamp_window_width(1600.0), 1600.0);
+        assert_eq!(clamp_window_width(5120.0), 5120.0);
+        assert_eq!(clamp_window_height(900.0), 900.0);
+        assert_eq!(clamp_thumbnail_size(185.0), 185.0);
+        // Outside: pulled to the nearest end.
+        assert_eq!(clamp_window_width(100.0), MIN_WINDOW_WIDTH);
+        assert_eq!(clamp_window_width(99_999.0), MAX_WINDOW_WIDTH);
+        assert_eq!(clamp_window_height(100.0), MIN_WINDOW_HEIGHT);
+        assert_eq!(clamp_window_height(99_999.0), MAX_WINDOW_HEIGHT);
+        assert_eq!(clamp_thumbnail_size(10.0), MIN_THUMBNAIL_SIZE);
+        assert_eq!(clamp_thumbnail_size(999.0), MAX_THUMBNAIL_SIZE);
+        // Non-finite: the default, never an end.
+        assert_eq!(clamp_window_width(f32::NAN), DEFAULT_WINDOW_WIDTH);
+        assert_eq!(clamp_window_height(f32::INFINITY), DEFAULT_WINDOW_HEIGHT);
+        assert_eq!(clamp_thumbnail_size(f32::NAN), DEFAULT_THUMBNAIL_SIZE);
+        // Only "list" is list.
+        assert_eq!(normalize_browse_layout("list"), "list");
+        assert_eq!(normalize_browse_layout("grid"), "grid");
+        assert_eq!(normalize_browse_layout("nonsense"), "grid");
+        assert_eq!(normalize_browse_layout(""), "grid");
     }
 
     #[test]

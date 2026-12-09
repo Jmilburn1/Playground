@@ -20,13 +20,14 @@ use crate::ui::components::update_types::{UpdateInfo, UpdateState};
 use crate::ui::theme;
 use crate::update_db::{self, UpdateRow};
 use crate::ui::components::{
-    format_size, mod_card, BrowseView, DownloadEvent, DownloadHistoryEntry,
+    format_size, mod_card, mod_list_row, BrowseLayout, BrowseView,
+    DownloadEvent, DownloadHistoryEntry,
     DownloadJob, DownloadJobState, DownloadRegistry, DownloadsTab, DropdownTick,
     FolderTarget,
     LaunchSetting, LayoutEvent, LayoutRunOutcome, LoadEvent, LoadOutcome,
     LoadPhase, LogKind, LogLine, LogOutcome, Message, ScanOutcome,
     OtherLinkRow, SettingsTab, SourceList, Tab, UpdateDbPresentation,
-    UpdateJudgement,
+    UpdateJudgement, LIST_ROW_H,
 };
 use futures::SinkExt as _;
 use iced::widget::image::Handle as ImageHandle;
@@ -56,7 +57,33 @@ enum GsChoice {
     Custom,
 }
 
+/// The Browse card height at the default 185px
+/// thumbnail size; `card_height_for` scales it with
+/// the toolbar's thumbnail slider (v1.7.4).
 const CARD_H: f32 = 258.0;
+/// The list layout's row pitch spacing (v1.7.4).
+const LIST_SPACING: f32 = 8.0;
+/// How long a window-resize burst must settle before
+/// the remembered size is written (v1.7.4), and the
+/// clock interval that watches for the settle. Short
+/// enough that resize-then-close still remembers,
+/// long enough that a drag writes once, not per frame.
+const WINDOW_SIZE_SETTLE: std::time::Duration =
+    std::time::Duration::from_millis(350);
+const WINDOW_SIZE_TICK: std::time::Duration =
+    std::time::Duration::from_millis(100);
+
+/// The Browse card height for a thumbnail (target
+/// card) width: proportional to the old 185x258 card,
+/// floored so the bottom panel's text and pills stay
+/// readable at the slider's small end and capped so
+/// the large end does not turn cards into posters.
+/// Pure, for testing.
+fn card_height_for(thumbnail_size: f32) -> f32 {
+    let size = crate::config::clamp_thumbnail_size(thumbnail_size);
+    (CARD_H * size / crate::config::DEFAULT_THUMBNAIL_SIZE)
+        .clamp(222.0, 340.0)
+}
 /// Splash window size, px (John, 2026-10-21): the logo at
 /// full native 1254 overflowed his screen — half cut off.
 /// His sizing call, measured off his own grid: the splash
@@ -78,7 +105,8 @@ const RESTORE_POSITION_WAIT: std::time::Duration =
     std::time::Duration::from_millis(500);
 /// How long after the batched restore fires before the
 /// verify net reads the window's size back: long enough
-/// that a landed restore demonstrably reads 1280x800,
+/// that a landed restore demonstrably reads the
+/// remembered size,
 /// so a splash-sized read means the restore truly
 /// never landed.
 const RESTORE_VERIFY_DELAY: std::time::Duration =
@@ -407,7 +435,7 @@ fn wizard_pill(
 /// The boot handover (splash -> main window) as a small
 /// state machine, driven by the Restore* messages and a
 /// short-lived clock subscription. It exists so the
-/// frame, the 1280x800 resize, and the centering move
+/// frame, the remembered-size resize, and the centering move
 /// can be collected first and fired as ONE batched shape
 /// change (owner, 2026-10-21: the previous sequence
 /// landed as three visible steps — the frame appeared
@@ -887,6 +915,27 @@ pub struct App {
     detect_found: usize,
     detect_missed: usize,
     window_size: Size,
+    /// The remembered main-window size (v1.7.4): read
+    /// from the config at launch, restored at the boot
+    /// handover, and rewritten as the user resizes.
+    remembered_window_size: Size,
+    /// The main window's id, once the boot handover
+    /// learns it — the maximized read at save time
+    /// asks about this window.
+    main_window_id: Option<iced::window::Id>,
+    /// A settled-size candidate waiting out its settle
+    /// window, and when that window ends. Only a
+    /// non-maximized, non-splash size ever lands here.
+    pending_window_size: Option<Size>,
+    window_size_settle_at: Option<std::time::Instant>,
+    /// The maximized read for a pending size is in
+    /// flight; the settle clock stands down meanwhile.
+    window_size_checking: bool,
+    /// Browse layout (v1.7.4): thumbnail grid or list
+    /// rows, and the grid's thumbnail (target card)
+    /// size. Both persist at once when changed.
+    browse_layout: BrowseLayout,
+    thumbnail_size: f32,
     /// Browse grid windowing: last reported scroll offset and
     /// viewport height (see the grid build in browse_view).
     grid_offset: f32,
@@ -984,6 +1033,13 @@ impl App {
         let settings_browse_default =
             browse_view_from_key(&mod_manager.browse_default_view());
         let settings_start_maximized = mod_manager.start_maximized();
+        // The remembered window size and Browse layout
+        // (v1.7.4), read once at launch like the theme.
+        let (remembered_w, remembered_h) = mod_manager.window_size();
+        let remembered_window_size = Size::new(remembered_w, remembered_h);
+        let browse_layout =
+            BrowseLayout::from_key(mod_manager.browse_layout());
+        let thumbnail_size = mod_manager.thumbnail_size();
         let settings_launch = mod_manager.launch_config();
         let settings_launch_slot_input = settings_launch
             .slot
@@ -1133,7 +1189,14 @@ impl App {
             detect_done: 0,
             detect_found: 0,
             detect_missed: 0,
-            window_size: Size::new(1280.0, 800.0),
+            window_size: remembered_window_size,
+            remembered_window_size,
+            main_window_id: None,
+            pending_window_size: None,
+            window_size_settle_at: None,
+            window_size_checking: false,
+            browse_layout,
+            thumbnail_size,
             grid_offset: 0.0,
             grid_view_h: 0.0,
             show_menu_open: false,
@@ -3839,6 +3902,41 @@ impl App {
                     iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
                 );
             }
+            Message::BrowseLayoutChanged(layout) => {
+                if layout == self.browse_layout {
+                    return Task::none();
+                }
+                self.browse_layout = layout;
+                if let Err(e) =
+                    self.mod_manager.set_browse_layout(layout.key())
+                {
+                    self.status =
+                        format!("Could not remember the layout: {}", e);
+                }
+                // Row pitch changes with the layout, so the
+                // old scroll offset means nothing here.
+                self.grid_offset = 0.0;
+                return iced::widget::scrollable::scroll_to(
+                    iced::widget::scrollable::Id::new("grid"),
+                    iced::widget::scrollable::AbsoluteOffset {
+                        x: 0.0,
+                        y: 0.0,
+                    },
+                );
+            }
+            Message::ThumbnailSizeChanged(size) => {
+                let size = crate::config::clamp_thumbnail_size(size);
+                if (size - self.thumbnail_size).abs() < 0.5 {
+                    return Task::none();
+                }
+                self.thumbnail_size = size;
+                if let Err(e) = self.mod_manager.set_thumbnail_size(size) {
+                    self.status = format!(
+                        "Could not remember the thumbnail size: {}",
+                        e
+                    );
+                }
+            }
             Message::SelectMod(id) => {
                 self.show_menu_open = false;
                 // A click on a card's star badge also lands here (the
@@ -4439,7 +4537,100 @@ impl App {
                 }
             },
             Message::LogErrorsOnlyToggled(on) => self.log_errors_only = on,
-            Message::WindowResized(size) => self.window_size = size,
+            Message::WindowResized(size) => {
+                self.window_size = size;
+                // Remembered window size (v1.7.4): only a
+                // post-handover, non-splash size is a
+                // candidate, and it waits out the settle
+                // window before anything is written — a
+                // drag is one save, not one per frame.
+                // Whether it is maximized is asked at
+                // save time (WindowSizeSaveTick), so a
+                // maximized size never overwrites the
+                // remembered windowed size.
+                if !self.booting
+                    && matches!(
+                        self.window_restore,
+                        RestoreState::Settled
+                    )
+                    && !Self::still_splash_sized(size)
+                {
+                    self.pending_window_size = Some(size);
+                    self.window_size_settle_at = Some(
+                        std::time::Instant::now()
+                            + WINDOW_SIZE_SETTLE,
+                    );
+                }
+            }
+            Message::WindowSizeSaveTick => {
+                let due = self.pending_window_size.is_some()
+                    && !self.window_size_checking
+                    && self
+                        .window_size_settle_at
+                        .map_or(false, |at| {
+                            std::time::Instant::now() >= at
+                        });
+                if due {
+                    match self.main_window_id {
+                        Some(id) => {
+                            self.window_size_checking = true;
+                            return iced::window::get_maximized(id)
+                                .map(Message::WindowMaximizedChecked);
+                        }
+                        // No window id was ever learned
+                        // (the handover found no window):
+                        // nothing to ask, save as-is.
+                        None => {
+                            return self
+                                .update(Message::WindowMaximizedChecked(
+                                    false,
+                                ));
+                        }
+                    }
+                }
+            }
+            Message::WindowMaximizedChecked(maximized) => {
+                self.window_size_checking = false;
+                // A resize that landed while the read was
+                // in flight restarted the settle window;
+                // leave its candidate for its own tick.
+                let settled = self
+                    .window_size_settle_at
+                    .map_or(true, |at| {
+                        std::time::Instant::now() >= at
+                    });
+                if !settled {
+                    return Task::none();
+                }
+                self.window_size_settle_at = None;
+                if let Some(size) = self.pending_window_size.take() {
+                    if !maximized
+                        && ((size.width
+                            - self.remembered_window_size.width)
+                            .abs()
+                            > 0.5
+                            || (size.height
+                                - self.remembered_window_size.height)
+                                .abs()
+                                > 0.5)
+                    {
+                        match self
+                            .mod_manager
+                            .set_window_size(size.width, size.height)
+                        {
+                            Ok(()) => {
+                                self.remembered_window_size = size;
+                            }
+                            Err(e) => {
+                                self.status = format!(
+                                    "Could not remember the window size: {}",
+                                    e
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             Message::RestoreWindowId(id) => {
                 // The handover's first fact. Collection
                 // starts exactly once per process:
@@ -4455,6 +4646,7 @@ impl App {
                 }
                 match id {
                     Some(id) => {
+                        self.main_window_id = Some(id);
                         self.window_restore = RestoreState::Collecting {
                             id,
                             deadline: std::time::Instant::now()
@@ -4493,12 +4685,23 @@ impl App {
                     // change.
                     Some(pos) => Task::batch(vec![
                         iced::window::toggle_decorations(id),
-                        iced::window::resize(id, Size::new(1280.0, 800.0)),
-                        iced::window::move_to(id, Self::main_top_left(pos)),
+                        iced::window::resize(
+                            id,
+                            self.remembered_window_size,
+                        ),
+                        iced::window::move_to(
+                            id,
+                            Self::main_top_left(
+                                pos,
+                                self.remembered_window_size,
+                            ),
+                        ),
                     ]),
                     // The read answered with no position:
                     // shape without the move.
-                    None => Self::restore_shape(id),
+                    None => {
+                        Self::restore_shape(id, self.remembered_window_size)
+                    }
                 };
             }
             Message::RestoreTick => return match self.window_restore {
@@ -4516,7 +4719,7 @@ impl App {
                         check_at: std::time::Instant::now()
                             + RESTORE_VERIFY_DELAY,
                     };
-                    Self::restore_shape(id)
+                    Self::restore_shape(id, self.remembered_window_size)
                 }
                 RestoreState::Verifying { id, check_at }
                     if std::time::Instant::now() >= check_at =>
@@ -4554,8 +4757,14 @@ impl App {
                     // loop.
                     let mut tasks = vec![
                         iced::window::toggle_decorations(id),
-                        iced::window::resize(id, Size::new(1280.0, 800.0)),
-                        Self::center_main_window(id),
+                        iced::window::resize(
+                            id,
+                            self.remembered_window_size,
+                        ),
+                        Self::center_main_window(
+                            id,
+                            self.remembered_window_size,
+                        ),
                     ];
                     if maximize {
                         tasks.push(iced::window::maximize(id, true));
@@ -4710,46 +4919,112 @@ impl App {
         // The search box lives on this row too (John) — it moved
         // down from the header to sit with the other browse controls.
         // Both boxes get rounded corners (John).
-        let toolbar = row![
-            text("Show:"),
-            // Custom dropdown (John, 2026-10-20): the pick_list's
-            // overlay menu leaked clicks through to the card under
-            // the menu, popping its details open on every pick.
-            // The replacement is a plain button here plus a menu
-            // of real buttons drawn in the stack's top layer (see
-            // the end of this function) — buttons capture their
-            // own clicks, so nothing reaches the grid beneath.
-            button(
-                row![
-                    text(format!("{}", self.view_filter)),
-                    Space::with_width(Length::Fill),
-                    // Drawn, not typed: the UI font has no ▾
-                    // glyph (it rendered as a hollow box on
-                    // John's build) — same fix as the star,
-                    // including its fixed-size container wrap,
-                    // mirroring the star badge's usage exactly.
-                    container(iced::widget::canvas(DropdownTick).width(12).height(12))
-                        .width(12)
-                        .height(12)
-                        .center_x(12)
-                        .center_y(12),
-                ]
-                .spacing(8),
-            )
-            .width(200)
-            .padding(8)
-            .on_press(Message::ToggleShowMenu)
-            // The field wears the highlighted buttons' color
-            // now (John, 2026-10-21) — the accent from
-            // ui::theme, not the old flat grey.
-            .style(theme::dropdown_field()),
+        // Custom dropdown (John, 2026-10-20): the pick_list's
+        // overlay menu leaked clicks through to the card under
+        // the menu, popping its details open on every pick.
+        // The replacement is a plain button here plus a menu
+        // of real buttons drawn in the stack's top layer (see
+        // the end of this function) — buttons capture their
+        // own clicks, so nothing reaches the grid beneath.
+        let show_dropdown: Element<'_, Message> = button(
+            row![
+                text(format!("{}", self.view_filter)),
+                Space::with_width(Length::Fill),
+                // Drawn, not typed: the UI font has no ▾
+                // glyph (it rendered as a hollow box on
+                // John's build) — same fix as the star,
+                // including its fixed-size container wrap,
+                // mirroring the star badge's usage exactly.
+                container(iced::widget::canvas(DropdownTick).width(12).height(12))
+                    .width(12)
+                    .height(12)
+                    .center_x(12)
+                    .center_y(12),
+            ]
+            .spacing(8),
+        )
+        .width(200)
+        .padding(8)
+        .on_press(Message::ToggleShowMenu)
+        // The field wears the highlighted buttons' color
+        // now (John, 2026-10-21) — the accent from
+        // ui::theme, not the old flat grey.
+        .style(theme::dropdown_field())
+        .into();
+        let search: Element<'_, Message> =
             text_input("Search Mods / Author", &self.search_query)
                 .style(theme::input_field())
                 .on_input(Message::SearchChanged)
                 .padding(8)
-                .width(300)
-        ]
-        .spacing(8);
+                .width(Length::Fill)
+                .into();
+        // Layout toggle (v1.7.4): thumbnail grid or list
+        // rows, plus the thumbnail-size slider.
+        let grid_button: Element<'_, Message> = button(text("Grid"))
+            .padding([8, 10])
+            .on_press(Message::BrowseLayoutChanged(BrowseLayout::Grid))
+            .style(theme::nav_pill(
+                self.browse_layout == BrowseLayout::Grid,
+            ))
+            .into();
+        let list_button: Element<'_, Message> = button(text("List"))
+            .padding([8, 10])
+            .on_press(Message::BrowseLayoutChanged(BrowseLayout::List))
+            .style(theme::nav_pill(
+                self.browse_layout == BrowseLayout::List,
+            ))
+            .into();
+        let thumbnail_slider: Element<'_, Message> = iced::widget::slider(
+            crate::config::MIN_THUMBNAIL_SIZE
+                ..=crate::config::MAX_THUMBNAIL_SIZE,
+            self.thumbnail_size,
+            Message::ThumbnailSizeChanged,
+        )
+        .step(5.0_f32)
+        .width(120)
+        .into();
+        let thumbnail_value: Element<'_, Message> =
+            text(format!("{}px", self.thumbnail_size.round() as i32))
+                .size(12)
+                .into();
+        // One row when the window is wide enough for it
+        // (comfortably so at 1920x1080); below that the
+        // layout controls drop to a second row instead
+        // of squeezing the search box away. The search
+        // box flexes either way.
+        let toolbar: Element<'_, Message> =
+            if self.window_size.width >= 1150.0 {
+                row![
+                    text("Show:"),
+                    show_dropdown,
+                    search,
+                    grid_button,
+                    list_button,
+                    text("Thumbnails"),
+                    thumbnail_slider,
+                    thumbnail_value,
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center)
+                .into()
+            } else {
+                column![
+                    row![text("Show:"), show_dropdown, search]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center),
+                    row![
+                        grid_button,
+                        list_button,
+                        text("Thumbnails"),
+                        thumbnail_slider,
+                        thumbnail_value,
+                    ]
+                    .spacing(8)
+                    .align_y(iced::Alignment::Center),
+                ]
+                .spacing(8)
+                .into()
+            };
         let pane_open = self
             .selected_mod
             .as_ref()
@@ -4771,6 +5046,81 @@ impl App {
             .center_x(Length::Fill)
             .center_y(Length::Fill)
             .into()
+        } else if self.browse_layout == BrowseLayout::List {
+            // List layout (v1.7.4): full-width rows at a
+            // fixed height, windowed exactly like the
+            // grid — only the rows around the visible
+            // window are built, the rest is spacer, so a
+            // ~2,900-mod library scrolls the same either
+            // way. Width math matches the grid's, so rows
+            // end the same margin from the edge.
+            let content_w = (self.window_size.width
+                - 24.0
+                - SIDEBAR_W
+                - 10.0
+                - PAGE_MARGIN
+                - SCROLLBAR_W)
+                .max(150.0);
+            let list_w = if pane_open {
+                (content_w - DETAILS_W - GRID_SPACING - SCROLLBAR_W)
+                    .max(150.0)
+            } else {
+                content_w
+            };
+            let rows_total = mods.len();
+            let pitch = LIST_ROW_H + LIST_SPACING;
+            let view_h = if self.grid_view_h > 0.0 {
+                self.grid_view_h
+            } else {
+                (self.window_size.height - 216.0).max(LIST_ROW_H)
+            };
+            const BUFFER_ROWS: usize = 5;
+            let first_row = ((self.grid_offset / pitch).floor() as usize)
+                .saturating_sub(BUFFER_ROWS)
+                .min(rows_total);
+            let visible_rows = (view_h / pitch).ceil() as usize + 1;
+            let end_row =
+                (first_row + visible_rows + 2 * BUFFER_ROWS).min(rows_total);
+
+            let mut list = column![]
+                .spacing(LIST_SPACING)
+                .width(list_w);
+            if first_row > 0 {
+                list = list.push(Space::with_height(
+                    first_row as f32 * pitch - LIST_SPACING,
+                ));
+            }
+            for m in mods.iter().skip(first_row).take(end_row - first_row) {
+                let fav = self.mod_manager.is_favorite(&m.favorite_key());
+                let selected =
+                    self.selected_mod.as_deref() == Some(m.id.as_str());
+                let conflict = self.mod_has_conflict(m);
+                let update_available = matches!(
+                    self.update_status.get(&m.id),
+                    Some(crate::ui::components::update_types::UpdateState::Available(_))
+                );
+                list = list.push(mod_list_row(
+                    m,
+                    self.icons.get(&m.id),
+                    fav,
+                    selected,
+                    conflict,
+                    update_available,
+                    self.hovered_card.as_deref() == Some(m.id.as_str()),
+                    self.switch_t(&m.id, m.state == ModState::Active),
+                ));
+            }
+            if end_row < rows_total {
+                list = list.push(Space::with_height(
+                    (rows_total - end_row) as f32 * pitch - LIST_SPACING,
+                ));
+            }
+            scrollable(list)
+                .id(iced::widget::scrollable::Id::new("grid"))
+                .on_scroll(Message::GridScrolled)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into()
         } else {
             // Layout rule (John, round 4, supersedes the old 5/4 rule):
             // FarmSim Hub's cards are about half our old width, so the
@@ -4809,11 +5159,22 @@ impl App {
             } else {
                 content_w
             };
-            let mut cols =
-                (((grid_w + GRID_SPACING) / (185.0 + GRID_SPACING)).floor() as usize)
-                    .clamp(3, 14);
+            // The thumbnail slider (v1.7.4) sets the
+            // target card width the column count aims
+            // for; the floor keeps a card readable at
+            // the slider's large end and on narrow
+            // windows (one column beats slivers).
+            let thumbnail_size = self.thumbnail_size;
+            let card_h = card_height_for(thumbnail_size);
+            let min_card_w = (thumbnail_size * 0.82).max(128.0);
+            let mut cols = (((grid_w + GRID_SPACING)
+                / (thumbnail_size + GRID_SPACING))
+                .floor() as usize)
+                .clamp(1, 24);
             while cols > 1
-                && (grid_w - (cols as f32 - 1.0) * GRID_SPACING) / (cols as f32) < 150.0
+                && (grid_w - (cols as f32 - 1.0) * GRID_SPACING)
+                    / (cols as f32)
+                    < min_card_w
             {
                 cols -= 1;
             }
@@ -4829,11 +5190,11 @@ impl App {
             // and therefore the scrollbar — is unchanged. The
             // last viewport arrives via Message::GridScrolled.
             let rows_total = (mods.len() + cols - 1) / cols;
-            let pitch = CARD_H + GRID_SPACING;
+            let pitch = card_h + GRID_SPACING;
             let view_h = if self.grid_view_h > 0.0 {
                 self.grid_view_h
             } else {
-                (self.window_size.height - 216.0).max(CARD_H)
+                (self.window_size.height - 216.0).max(card_h)
             };
             const BUFFER_ROWS: usize = 3;
             // The window renders from the offset the
@@ -4869,7 +5230,7 @@ impl App {
                         conflict,
                         update_available,
                         card_w,
-                        CARD_H,
+                        card_h,
                         self.hovered_card.as_deref() == Some(m.id.as_str()),
                         self.switch_t(&m.id, m.state == ModState::Active),
                     ));
@@ -10274,8 +10635,9 @@ impl App {
     /// Hand the window back its ordinary shape when the
     /// boot ends, as ONE shape change. The launch window
     /// is borderless (see `run`), so the handover is:
-    /// re-decorate it, resize it to the app's standard
-    /// 1280x800, and re-center it on the splash's center
+    /// re-decorate it, resize it to the remembered
+    /// window size (1280x800 until the user resizes),
+    /// and re-center it on the splash's center
     /// point (the splash launched centered — John,
     /// 2026-10-21; inheriting its top-left would push
     /// the bigger window off the right and bottom
@@ -10343,21 +10705,25 @@ impl App {
     /// position can't be known (the read answered None,
     /// or never answered at all). See restore_window for
     /// why the shape never rides on the position read.
-    fn restore_shape(id: iced::window::Id) -> Task<Message> {
+    fn restore_shape(id: iced::window::Id, size: Size) -> Task<Message> {
         Task::batch(vec![
             iced::window::toggle_decorations(id),
-            iced::window::resize(id, Size::new(1280.0, 800.0)),
+            iced::window::resize(id, size),
         ])
     }
 
     /// The main window's top-left when it is centered on
     /// the splash's center point: the splash sits at
     /// `splash_pos` at SPLASH_W x SPLASH_H, and the main
-    /// window is 1280x800 around the same center.
-    fn main_top_left(splash_pos: iced::Point) -> iced::Point {
+    /// window — at its remembered size (v1.7.4) — sits
+    /// around the same center.
+    fn main_top_left(
+        splash_pos: iced::Point,
+        size: Size,
+    ) -> iced::Point {
         iced::Point::new(
-            splash_pos.x + SPLASH_W / 2.0 - 640.0,
-            splash_pos.y + SPLASH_H / 2.0 - 400.0,
+            splash_pos.x + SPLASH_W / 2.0 - size.width / 2.0,
+            splash_pos.y + SPLASH_H / 2.0 - size.height / 2.0,
         )
     }
 
@@ -10368,9 +10734,14 @@ impl App {
     /// never landed, correctness beats choreography and
     /// the move rides the position read exactly as it
     /// did before the batching.
-    fn center_main_window(id: iced::window::Id) -> Task<Message> {
+    fn center_main_window(
+        id: iced::window::Id,
+        size: Size,
+    ) -> Task<Message> {
         iced::window::get_position(id).then(move |pos| match pos {
-            Some(pos) => iced::window::move_to(id, Self::main_top_left(pos)),
+            Some(pos) => {
+                iced::window::move_to(id, Self::main_top_left(pos, size))
+            }
             None => Task::none(),
         })
     }
@@ -10378,7 +10749,8 @@ impl App {
     /// The safety net's trigger, kept pure for testing:
     /// the window still wears the splash's exact size
     /// (within a pixel — the shell reports logical size,
-    /// so a landed resize reads exactly 1280x800).
+    /// so a landed resize reads the remembered size,
+    /// never the splash's).
     fn still_splash_sized(size: Size) -> bool {
         (size.width - SPLASH_W).abs() < 1.0 && (size.height - SPLASH_H).abs() < 1.0
     }
@@ -10753,6 +11125,16 @@ impl App {
         // the handover settles, so the app carries no
         // timer for the rest of its life.
         let mut subs = vec![events];
+        // The remembered-size settle clock (v1.7.4):
+        // runs only while a resize candidate waits.
+        if self.pending_window_size.is_some()
+            && !self.window_size_checking
+        {
+            subs.push(
+                iced::time::every(WINDOW_SIZE_TICK)
+                    .map(|_| Message::WindowSizeSaveTick),
+            );
+        }
         if self.window_restore.ticking() {
             subs.push(iced::time::every(RESTORE_TICK).map(|_| Message::RestoreTick));
         }
@@ -11244,7 +11626,8 @@ pub fn run(mod_manager: ModManager) -> anyhow::Result<()> {
             // logo's native 1254 overflowed his screen),
             // borderless and transparent, so the
             // artwork floats on the desktop in its own
-            // shape. At handoff it is resized to 1280x800,
+            // shape. At handoff it is resized to the
+            // remembered window size,
             // re-decorated, and re-centered on the same
             // screen center (see App::restore_window) —
             // the main window's size and decorations are
@@ -11382,13 +11765,39 @@ mod tests {
 
     #[test]
     fn main_top_left_centers_on_the_splash_center() {
+        // The default remembered size on a 1920x1080
+        // screen: centered splash at (702, 344), main
+        // window at (320, 140).
         assert_eq!(
-            App::main_top_left(iced::Point::new(702.0, 344.0)),
+            App::main_top_left(
+                iced::Point::new(702.0, 344.0),
+                Size::new(1280.0, 800.0),
+            ),
             iced::Point::new(320.0, 140.0)
         );
+        // A remembered size that fits the same screen
+        // centers on the same point.
         assert_eq!(
-            App::main_top_left(iced::Point::new(1022.0, 604.0)),
-            iced::Point::new(640.0, 400.0)
+            App::main_top_left(
+                iced::Point::new(702.0, 344.0),
+                Size::new(1600.0, 900.0),
+            ),
+            iced::Point::new(160.0, 90.0)
         );
+    }
+
+    #[test]
+    fn card_height_follows_thumbnail_size() {
+        // The default slider position keeps the old card.
+        assert_eq!(card_height_for(185.0), CARD_H);
+        // The ends clamp to the readable floor/cap.
+        assert_eq!(card_height_for(140.0), 222.0);
+        assert_eq!(card_height_for(280.0), 340.0);
+        // Out-of-range and non-finite inputs clamp first.
+        assert_eq!(card_height_for(10.0), 222.0);
+        assert_eq!(card_height_for(f32::NAN), CARD_H);
+        // Between the ends it grows with the slider.
+        assert!(card_height_for(220.0) > CARD_H);
+        assert!(card_height_for(220.0) < 340.0);
     }
 }

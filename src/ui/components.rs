@@ -441,6 +441,37 @@ impl std::fmt::Display for BrowseView {
     }
 }
 
+/// How Browse lays its mods out (v1.7.4): thumbnail
+/// cards in a grid, or full-width list rows. Picked on
+/// the Browse toolbar and persisted in the config as
+/// "grid" / "list".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowseLayout {
+    Grid,
+    List,
+}
+
+impl BrowseLayout {
+    /// The stored config key for this layout.
+    pub fn key(&self) -> &'static str {
+        match self {
+            BrowseLayout::Grid => "grid",
+            BrowseLayout::List => "list",
+        }
+    }
+
+    /// The layout a stored key names; anything but
+    /// "list" is the grid (see
+    /// `config::normalize_browse_layout`).
+    pub fn from_key(key: &str) -> Self {
+        if crate::config::normalize_browse_layout(key) == "list" {
+            BrowseLayout::List
+        } else {
+            BrowseLayout::Grid
+        }
+    }
+}
+
 /// Result of a background library scan: the mods found and the
 /// conflicts detected among them.
 #[derive(Debug, Clone)]
@@ -609,6 +640,14 @@ pub enum Message {
     /// Sidebar library shortcut: jump to Browse showing this view.
     LibraryFilter(BrowseView),
     BrowseViewChanged(BrowseView),
+    /// Browse toolbar (v1.7.4): switch between the
+    /// thumbnail grid and the list rows. Persists at
+    /// once, like the theme.
+    BrowseLayoutChanged(BrowseLayout),
+    /// Browse toolbar (v1.7.4): the thumbnail-size
+    /// slider moved (target card width in px). Persists
+    /// at once, like the theme.
+    ThumbnailSizeChanged(f32),
     SelectMod(String),
     CloseDetails,
     ToggleFavorite(String),
@@ -759,6 +798,15 @@ pub enum Message {
     /// One event from a Layout background job.
     LayoutEvent(LayoutEvent),
     WindowResized(iced::Size),
+    /// Remembered window size (v1.7.4): the settle clock
+    /// for a resize burst — when it comes due, the app
+    /// asks whether the window is maximized before
+    /// saving anything.
+    WindowSizeSaveTick,
+    /// Remembered window size (v1.7.4): the maximized
+    /// read answered. Only a non-maximized size is ever
+    /// written to the config.
+    WindowMaximizedChecked(bool),
     /// Boot handover (splash -> main window): the window
     /// id read answered. The handover collects this fact
     /// and the splash's position, then fires frame + size
@@ -988,6 +1036,279 @@ fn initials(name: &str) -> String {
         .collect()
 }
 
+/// One status pill (state, category, Favorite, Has
+/// conflicts, Update) — the rounded chip the card and
+/// the list row share, so the two layouts never drift.
+fn status_pill<'a>(label: String, bg: Color) -> Element<'a, Message> {
+    container(
+        text(label)
+            .size(10)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(Color::from_rgb(0.97, 0.97, 0.98)),
+    )
+    .padding([2, 6])
+    .style(move |_| container::Style {
+        background: Some(iced::Background::Color(bg)),
+        border: iced::Border {
+            radius: 9.0.into(),
+            ..iced::Border::default()
+        },
+        ..container::Style::default()
+    })
+    .into()
+}
+
+/// The state pill's ground color, shared by card and
+/// list row.
+fn state_color(state: &ModState) -> Color {
+    match state {
+        ModState::Active => Color::from_rgb(0.16, 0.45, 0.22),
+        ModState::Archived => Color::from_rgb(0.55, 0.42, 0.13),
+        ModState::Conflict | ModState::Error => {
+            Color::from_rgb(0.62, 0.16, 0.13)
+        }
+    }
+}
+
+/// The favorite star badge: a drawn star (StarIcon) in
+/// a dark circular button. Clicking toggles the
+/// favorite without opening details.
+fn star_badge<'a>(mod_id: &str, is_favorite: bool) -> Element<'a, Message> {
+    button(
+        container(
+            iced::widget::canvas(StarIcon {
+                filled: is_favorite,
+            })
+            .width(16)
+            .height(16),
+        )
+        .width(26)
+        .height(26)
+        .center_x(26)
+        .center_y(26),
+    )
+    .width(26)
+    .height(26)
+    .padding(0)
+    .style(|_, _| button::Style {
+        background: Some(iced::Background::Color(theme::panel())),
+        border: iced::Border {
+            radius: 13.0.into(),
+            ..iced::Border::default()
+        },
+        ..button::Style::default()
+    })
+    .on_press(Message::CardToggleFavorite(mod_id.to_string()))
+    .into()
+}
+
+/// The activate/deactivate slider switch, drawn on a
+/// canvas (SwitchIcon). Flipping it runs the same move
+/// operations the details panel's buttons run.
+fn state_switch<'a>(mod_id: &str, switch_t: f32) -> Element<'a, Message> {
+    button(
+        container(
+            iced::widget::canvas(SwitchIcon { t: switch_t })
+                .width(34)
+                .height(19),
+        )
+        .width(34)
+        .height(19)
+        .center_x(34)
+        .center_y(19),
+    )
+    .width(34)
+    .height(19)
+    .padding(0)
+    .style(|_, _| button::Style {
+        background: None,
+        ..button::Style::default()
+    })
+    .on_press(Message::CardToggleState(mod_id.to_string()))
+    .into()
+}
+
+/// The card/row surface: ground, border, and hover
+/// lift, shared so grid and list read as one app.
+/// Selected wins over hover; favorites wear the
+/// thicker grey border.
+fn mod_surface_style(
+    is_selected: bool,
+    is_hovered: bool,
+    is_favorite: bool,
+) -> container::Style {
+    let lifted = is_hovered && !is_selected;
+    container::Style {
+        background: Some(iced::Background::Color(if is_selected {
+            Color::from_rgb(0.20, 0.21, 0.24)
+        } else if lifted {
+            Color::from_rgb(0.11, 0.13, 0.15)
+        } else {
+            theme::base()
+        })),
+        border: iced::Border {
+            color: if is_selected {
+                Color::from_rgb(0.82, 0.83, 0.87)
+            } else if lifted {
+                theme::accent()
+            } else if is_favorite {
+                Color::from_rgb(0.58, 0.59, 0.63)
+            } else {
+                Color::from_rgb(0.30, 0.31, 0.34)
+            },
+            width: if is_selected || is_favorite {
+                2.0
+            } else {
+                1.0
+            },
+            radius: 8.0.into(),
+        },
+        shadow: if lifted {
+            iced::Shadow {
+                color: Color {
+                    a: 0.5,
+                    ..theme::base()
+                },
+                offset: iced::Vector::new(0.0, 3.0),
+                blur_radius: 10.0,
+            }
+        } else {
+            iced::Shadow::default()
+        },
+        ..container::Style::default()
+    }
+}
+
+/// One list row's fixed height (v1.7.4). Fixed, like
+/// the card height, so Browse's windowed scrolling
+/// can pad the rows it does not build.
+pub const LIST_ROW_H: f32 = 72.0;
+
+/// One mod as a full-width list row (v1.7.4): small
+/// thumbnail, name over an author/version/category
+/// line, the same status pills the card carries, the
+/// star, and the activate switch. The whole row is
+/// the click target for the details fly-out, exactly
+/// like the card.
+pub fn mod_list_row<'a>(
+    mod_data: &'a Mod,
+    icon: Option<&iced::widget::image::Handle>,
+    is_favorite: bool,
+    is_selected: bool,
+    has_conflict: bool,
+    update_available: bool,
+    is_hovered: bool,
+    switch_t: f32,
+) -> Element<'a, Message> {
+    const THUMB_W: f32 = 84.0;
+    const THUMB_H: f32 = 52.0;
+    let thumb: Element<'a, Message> = match icon {
+        Some(handle) => iced::widget::image(handle.clone())
+            .width(THUMB_W)
+            .height(THUMB_H)
+            .content_fit(iced::ContentFit::Cover)
+            .into(),
+        None => container(
+            text(initials(&mod_data.name))
+                .size(18)
+                .color(Color::from_rgb(0.85, 0.86, 0.9)),
+        )
+        .width(THUMB_W)
+        .height(THUMB_H)
+        .center_x(THUMB_W)
+        .center_y(THUMB_H)
+        .style(|_| container::Style {
+            background: Some(iced::Background::Color(
+                Color::from_rgb(0.22, 0.23, 0.26),
+            )),
+            ..container::Style::default()
+        })
+        .into(),
+    };
+
+    // Author, version, and category on one line — the
+    // facts the card spreads over its bottom panel.
+    let mut facts: Vec<String> = Vec::new();
+    if let Some(author) = &mod_data.author {
+        facts.push(author.clone());
+    }
+    facts.push(format!("v{}", mod_data.version));
+    if let Some(category) = mod_data.categories.first() {
+        facts.push(category.clone());
+    }
+    let titles = column![
+        text(mod_data.name.clone())
+            .size(14)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(Color::from_rgb(0.94, 0.94, 0.96)),
+        text(facts.join("  ·  "))
+            .size(12)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .color(Color::from_rgb(0.62, 0.63, 0.67)),
+    ]
+    .spacing(3)
+    .width(Length::Fill);
+
+    let mut pills = row![status_pill(
+        format!("{:?}", mod_data.state),
+        state_color(&mod_data.state),
+    )]
+    .spacing(6);
+    if is_favorite {
+        pills = pills.push(status_pill(
+            "Favorite".to_string(),
+            Color::from_rgb(0.32, 0.33, 0.37),
+        ));
+    }
+    if has_conflict {
+        pills = pills.push(status_pill(
+            "Has conflicts".to_string(),
+            Color::from_rgb(0.62, 0.16, 0.13),
+        ));
+    }
+    if update_available {
+        pills = pills.push(status_pill(
+            "Update".to_string(),
+            Color::from_rgb(0.25, 0.35, 0.55),
+        ));
+    }
+
+    // Only Active/Archived mods carry a switch (a
+    // conflicted or errored mod's state is not a
+    // two-position question); the spacer keeps the
+    // star column aligned either way.
+    let switch: Element<'a, Message> =
+        if matches!(mod_data.state, ModState::Active | ModState::Archived) {
+            state_switch(&mod_data.id, switch_t)
+        } else {
+            iced::widget::Space::with_width(34).into()
+        };
+
+    let content = row![
+        thumb,
+        titles,
+        pills,
+        star_badge(&mod_data.id, is_favorite),
+        switch,
+    ]
+    .spacing(10)
+    .align_y(iced::Alignment::Center);
+
+    let surface = container(content)
+        .width(Length::Fill)
+        .height(LIST_ROW_H)
+        .padding([8, 10])
+        .style(move |_| {
+            mod_surface_style(is_selected, is_hovered, is_favorite)
+        });
+
+    iced::widget::mouse_area(surface)
+        .on_release(Message::SelectMod(mod_data.id.clone()))
+        .on_enter(Message::CardHover(Some(mod_data.id.clone())))
+        .on_exit(Message::CardHover(None))
+        .into()
+}
+
 /// One mod card for the browse grid (Hub-style, John's round-4 spec):
 /// the mod icon fills the TOP of the card with the category as a
 /// colored pill overlaid top-left, and a dark bottom panel carries
@@ -1009,18 +1330,21 @@ pub fn mod_card<'a>(
     is_hovered: bool,
     switch_t: f32,
 ) -> Element<'a, Message> {
-    const ICON_H: f32 = 100.0;
+    // The icon follows the card height the thumbnail
+    // slider set (v1.7.4): 100px on the old 258px
+    // card, proportionally less/more at the ends.
+    let icon_h = (height * 100.0 / 258.0).clamp(64.0, 150.0);
     let icon_img: Element<'a, Message> = match icon {
         Some(handle) => iced::widget::image(handle.clone())
             .width(Length::Fill)
-            .height(ICON_H)
+            .height(icon_h)
             .content_fit(iced::ContentFit::Cover)
             .into(),
         None => container(text(initials(&mod_data.name)).size(30).color(Color::from_rgb(0.85, 0.86, 0.9)))
             .width(Length::Fill)
-            .height(ICON_H)
+            .height(icon_h)
             .center_x(Length::Fill)
-            .center_y(ICON_H)
+            .center_y(icon_h)
             .style(|_| container::Style {
                 background: Some(iced::Background::Color(Color::from_rgb(0.22, 0.23, 0.26))),
                 ..container::Style::default()
@@ -1034,29 +1358,7 @@ pub fn mod_card<'a>(
     // star glyph tried — U+2605, U+2606, and U+22C6 at John's
     // suggestion — rendered as a hollow box in this toolkit's
     // default font on his Windows build. A drawn star needs no font.
-    let star_badge = button(
-        container(
-            iced::widget::canvas(StarIcon { filled: is_favorite })
-                .width(16)
-                .height(16),
-        )
-        .width(26)
-        .height(26)
-        .center_x(26)
-        .center_y(26),
-    )
-    .width(26)
-    .height(26)
-    .padding(0)
-    .style(|_, _| button::Style {
-        background: Some(iced::Background::Color(theme::panel())),
-        border: iced::Border {
-            radius: 13.0.into(),
-            ..iced::Border::default()
-        },
-        ..button::Style::default()
-    })
-    .on_press(Message::CardToggleFavorite(mod_data.id.clone()));
+    let star_badge = star_badge(&mod_data.id, is_favorite);
 
     // The category pill no longer sits in the image's
     // top corner (cosmetic round M10, John, 2026-10-23):
@@ -1069,7 +1371,7 @@ pub fn mod_card<'a>(
         .push(star_badge);
     let overlay: Element<'a, Message> = container(overlay_row)
         .width(Length::Fill)
-        .height(ICON_H)
+        .height(icon_h)
         .padding(7)
         .into();
     // Inset the image a few px inside the card: the card's border is
@@ -1109,35 +1411,14 @@ pub fn mod_card<'a>(
     // Status row of pills (John's round-4 tweak): the mod's state as
     // a pill, then Favorite (grey), then Has conflicts (red pill,
     // white text) — all the same rounded shape.
-    let pill = |label: String, bg: Color| {
-        container(
-            text(label)
-                .size(10)
-                .wrapping(iced::widget::text::Wrapping::None)
-                .color(Color::from_rgb(0.97, 0.97, 0.98)),
-        )
-        .padding([2, 6])
-        .style(move |_| container::Style {
-            background: Some(iced::Background::Color(bg)),
-            border: iced::Border {
-                radius: 9.0.into(),
-                ..iced::Border::default()
-            },
-            ..container::Style::default()
-        })
-    };
-    let state_bg = match mod_data.state {
-        ModState::Active => Color::from_rgb(0.16, 0.45, 0.22),
-        ModState::Archived => Color::from_rgb(0.55, 0.42, 0.13),
-        ModState::Conflict | ModState::Error => Color::from_rgb(0.62, 0.16, 0.13),
-    };
+    let state_bg = state_color(&mod_data.state);
     // Pills in one row when the card is wide enough — John prefers
     // the third pill to stay on the row (with slightly smaller pill
     // text) over wrapping. On narrow cards they flow two per row:
     // an overflowing row gets its children flex-shrunk to slivers
     // (seen live as colored dashes).
     let mut pill_items: Vec<Element<'a, Message>> =
-        vec![pill(format!("{:?}", mod_data.state), state_bg).into()];
+        vec![status_pill(format!("{:?}", mod_data.state), state_bg)];
     // The category pill, down from the image's top
     // corner (M10) and wearing the THEME now, not a
     // per-category color (M9, John, 2026-10-23: "less
@@ -1149,22 +1430,22 @@ pub fn mod_card<'a>(
     if let Some(category) = mod_data.categories.first() {
         pill_items.insert(
             0,
-            pill(category.clone(), theme::accent()).into(),
+            status_pill(category.clone(), theme::accent()),
         );
     }
     if is_favorite {
         pill_items.push(
-            pill("Favorite".to_string(), Color::from_rgb(0.32, 0.33, 0.37)).into(),
+            status_pill("Favorite".to_string(), Color::from_rgb(0.32, 0.33, 0.37)),
         );
     }
     if has_conflict {
         pill_items.push(
-            pill("Has conflicts".to_string(), Color::from_rgb(0.62, 0.16, 0.13)).into(),
+            status_pill("Has conflicts".to_string(), Color::from_rgb(0.62, 0.16, 0.13)),
         );
     }
     if update_available {
         pill_items.push(
-            pill("Update".to_string(), Color::from_rgb(0.25, 0.35, 0.55)).into(),
+            status_pill("Update".to_string(), Color::from_rgb(0.25, 0.35, 0.55)),
         );
     }
     if width >= 195.0 {
@@ -1199,21 +1480,7 @@ pub fn mod_card<'a>(
     // no font glyph or stock widget is trusted to look the
     // same on every build.
     if matches!(mod_data.state, ModState::Active | ModState::Archived) {
-        let switch = button(
-            container(iced::widget::canvas(SwitchIcon { t: switch_t }).width(34).height(19))
-                .width(34)
-                .height(19)
-                .center_x(34)
-                .center_y(19),
-        )
-        .width(34)
-        .height(19)
-        .padding(0)
-        .style(|_, _| button::Style {
-            background: None,
-            ..button::Style::default()
-        })
-        .on_press(Message::CardToggleState(mod_data.id.clone()));
+        let switch = state_switch(&mod_data.id, switch_t);
         // Bottom RIGHT of the card, and wordless (owner
         // ruling, 2026-10-22, from the Playground room): the
         // switch alone at the panel's right edge — "the pill
@@ -1245,44 +1512,7 @@ pub fn mod_card<'a>(
         .width(width)
         .height(height)
         .style(move |_| {
-            // Hover lift (feel pass, 2026-10-23): the
-            // hovered card rises off the grid — its ground
-            // lightens a step toward the panel, its edge
-            // leans toward the accent, and a soft shadow
-            // appears under it. Selected still wins.
-            let lifted = is_hovered && !is_selected;
-            container::Style {
-                background: Some(iced::Background::Color(if is_selected {
-                    Color::from_rgb(0.20, 0.21, 0.24)
-                } else if lifted {
-                    Color::from_rgb(0.11, 0.13, 0.15)
-                } else {
-                    theme::base()
-                })),
-                border: iced::Border {
-                    color: if is_selected {
-                        Color::from_rgb(0.82, 0.83, 0.87)
-                    } else if lifted {
-                        theme::accent()
-                    } else if is_favorite {
-                        Color::from_rgb(0.58, 0.59, 0.63)
-                    } else {
-                        Color::from_rgb(0.30, 0.31, 0.34)
-                    },
-                    width: if is_selected || is_favorite { 2.0 } else { 1.0 },
-                    radius: 8.0.into(),
-                },
-                shadow: if lifted {
-                    iced::Shadow {
-                        color: Color { a: 0.5, ..theme::base() },
-                        offset: iced::Vector::new(0.0, 3.0),
-                        blur_radius: 10.0,
-                    }
-                } else {
-                    iced::Shadow::default()
-                },
-                ..container::Style::default()
-            }
+            mod_surface_style(is_selected, is_hovered, is_favorite)
         });
 
     iced::widget::mouse_area(card)
